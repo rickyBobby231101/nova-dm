@@ -8,6 +8,7 @@ import os
 import shutil
 import socket as _socket
 import subprocess
+from datetime import timedelta
 
 import requests
 from flask import (
@@ -21,6 +22,7 @@ from flask import (
     session,
     url_for,
 )
+from flask.sessions import SecureCookieSessionInterface
 from flask_socketio import SocketIO, emit, join_room
 
 from engine import (
@@ -47,7 +49,78 @@ app = Flask(__name__)
 # was fine while nothing but the living room could reach this; it is not fine
 # now that the session cookie is the only thing saying who the DM is.
 app.secret_key = auth.secret_key()
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    # Secure is decided per request: on for HTTPS (including tailscale serve,
+    # which terminates TLS and proxies to this process), off for localhost.
+    SESSION_COOKIE_SECURE=False,
+    PERMANENT_SESSION_LIFETIME=timedelta(days=30),
+)
 socketio = SocketIO(app, async_mode="threading")
+
+
+def _request_is_https() -> bool:
+    """True when the browser is on HTTPS.
+
+    `tailscale serve` terminates TLS on the tailnet and proxies plain HTTP
+    from 127.0.0.1, marking the original scheme in X-Forwarded-Proto. That
+    header is only trusted from loopback — a client that can connect directly
+    must not get to decide the cookie flags.
+    """
+    remote = request.remote_addr or ""
+    if remote in ("127.0.0.1", "::1"):
+        proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        if proto == "https":
+            return True
+    return bool(request.is_secure)
+
+
+def _cookie_secure() -> bool:
+    forced = os.environ.get("NOVA_DM_COOKIE_SECURE", "").strip().lower()
+    if forced in ("1", "true", "yes", "on"):
+        return True
+    if forced in ("0", "false", "no", "off"):
+        return False
+    try:
+        return _request_is_https()
+    except RuntimeError:
+        return False
+
+
+class _SessionInterface(SecureCookieSessionInterface):
+    def get_cookie_secure(self, app):
+        return _cookie_secure()
+
+
+app.session_interface = _SessionInterface()
+
+
+def _set_player_cookie(resp, token: str):
+    """The seat cookie. HttpOnly so page script cannot read it, Secure when
+    the browser arrived over HTTPS, SameSite so another site cannot post it."""
+    resp.set_cookie(
+        "session_token",
+        token,
+        max_age=60 * 60 * 24 * 30,
+        httponly=True,
+        samesite="Lax",
+        secure=_cookie_secure(),
+        path="/",
+    )
+    return resp
+
+
+def _client_key() -> str:
+    """Who to throttle. Behind `tailscale serve` every player is 127.0.0.1,
+    and the real address is the first X-Forwarded-For hop. Off loopback that
+    header is the client's to forge, so it is ignored."""
+    remote = request.remote_addr or ""
+    if remote in ("127.0.0.1", "::1"):
+        forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
+    return remote or "unknown"
 
 
 @app.after_request
@@ -101,25 +174,25 @@ def _at_the_table() -> bool:
 
 
 def _is_dm() -> bool:
-    """Anyone at the table can drive the manual controls.
+    """The join code seats you. The DM password runs the fight.
 
-    There used to be a second password for this. Daniel, 2026-09-05: "we don't
-    need a password." The threat model is a private tailnet among invited
-    friends, and the join code is already the door — a second credential only
-    meant that the one person who could unstick a stalled turn had to be at the
-    laptop that knew it.
+    Watching the table and playing a character need the join code. Starting
+    encounters, dealing damage, awarding XP, and the rest of the manual
+    controls need the DM password as well. A code read aloud over a call is
+    not the credential that should be able to do those — anyone holding the
+    phone it was typed into would otherwise have the board.
 
     The controls themselves stay. They are the escape hatch for when the model
-    stalls or gets something badly wrong, and deleting a working escape hatch
-    because it is not the happy path is how an evening ends early. What is gone
-    is the extra lock on them, not the hatch.
-
-    Consequence, stated plainly: anyone with the join code can now heal, damage,
-    award XP, and end encounters. At a table of invited friends that is a
-    feature — it is how someone else keeps the game moving when Daniel is
-    playing rather than running it.
+    stalls or gets something badly wrong.
     """
-    return _at_the_table()
+    return _at_the_table() and bool(session.get("is_dm"))
+
+
+def _player_owns(character_id) -> bool:
+    """The character on this socket belongs to the seated player."""
+    player = _current_player()
+    char = character.get_character(character_id) if character_id else None
+    return bool(player and char and char["player_id"] == player["id"])
 
 
 def _current_player():
@@ -157,10 +230,18 @@ def do_join():
     # An already-seated browser doesn't re-enter the code to make a second
     # character; a new one always does.
     if not _at_the_table():
+        key = _client_key()
+        if auth.join_attempts.blocked(key):
+            return render_template(
+                "join.html", need_code=True, name=name,
+                error="Too many tries. Wait a few minutes and try again.",
+            ), 429
         if not auth.check_join_code(request.form.get("join_code", "")):
+            auth.join_attempts.record_failure(key)
             return render_template("join.html", need_code=True,
                                    error="That join code isn't right.",
                                    name=name), 403
+        auth.join_attempts.record_success(key)
         session["at_the_table"] = True
         session.permanent = True
 
@@ -193,8 +274,7 @@ def do_join():
         player = character.create_player(name)
 
     resp = make_response(redirect(url_for("characters")))
-    resp.set_cookie("session_token", player["session_token"], max_age=60 * 60 * 24 * 30)
-    return resp
+    return _set_player_cookie(resp, player["session_token"])
 
 
 @app.route("/characters", methods=["GET", "POST"])
@@ -350,27 +430,42 @@ def play():
     return render_template("player.html", companions=character.list_npcs(), player=player, character=char)
 
 
+def _render_dm(can_control: bool, error: str = None, status: int = 200):
+    html = render_template(
+        "dm.html",
+        encounter=encounter.get_state(),
+        characters=character.list_active_characters(),
+        conditions=encounter.list_conditions(),
+        scene=chronicle.get_scene(),
+        here=presence.here(),
+        can_control=can_control,
+        error=error,
+    )
+    return html if status == 200 else (html, status)
+
+
 @app.route("/dm", methods=["GET", "POST"])
 @requires_table
 def dm_screen():
-    """The table, watched.
+    """The table, watched. The controls are a second door.
 
-    Nova runs the game now, so this is a spectator view: the feed, the board,
-    the party and who is actually connected. Anyone with the join code can
-    watch, because there is no longer a privileged human whose screen this is.
-
-    The manual controls are still here, and stay that way deliberately. They
-    are the only way to move the game when the model stalls or gets something
-    badly wrong, and deleting a working escape hatch because it is not the
-    happy path is how an evening ends early. As of 2026-09-05 they are open to
-    anyone at the table rather than behind a second password — see _is_dm.
+    Anyone with the join code can watch: the feed, the board, who is
+    connected. Starting fights, dealing damage, and awarding XP need the DM
+    password. The form on this page is that door; the socket events are
+    where it is actually enforced.
     """
-    return render_template("dm.html", encounter=encounter.get_state(),
-                          characters=character.list_active_characters(),
-                          conditions=encounter.list_conditions(),
-                          scene=chronicle.get_scene(),
-                          here=presence.here(),
-                          can_control=_is_dm())
+    if request.method == "POST":
+        key = _client_key()
+        if auth.dm_attempts.blocked(key):
+            return _render_dm(False, "Too many tries. Wait a few minutes and try again.", 429)
+        if not auth.check_dm_password(request.form.get("dm_password", "")):
+            auth.dm_attempts.record_failure(key)
+            return _render_dm(False, "That password isn't right.", 403)
+        auth.dm_attempts.record_success(key)
+        session["is_dm"] = True
+        session.permanent = True
+        return redirect(url_for("dm_screen"))
+    return _render_dm(_is_dm())
 
 
 @app.route("/narration/<clip_id>.wav")
@@ -398,9 +493,29 @@ def api_encounter():
 @requires_table
 def api_character(character_id):
     char = character.get_character(character_id)
-    if not char:
+    player = _current_player()
+    # Same rule as /play: a seat reads its own sheet. The DM reads any of them.
+    # 404 either way, so guessing ids doesn't confirm who exists.
+    if not char or (not _is_dm() and (not player or char["player_id"] != player["id"])):
         return jsonify({"error": "not found"}), 404
     return jsonify(char)
+
+
+def at_table_only(handler):
+    """A socket event that any seated player may send, and nobody else.
+
+    `connect` already refuses a browser that never gave the join code. This
+    is the same check on the event itself: a connection that raced the
+    refusal, or one whose cookie has since been dropped, must not still be
+    able to roll, act, or mute the table.
+    """
+    @functools.wraps(handler)
+    def wrapper(*args, **kwargs):
+        if not _at_the_table():
+            return None
+        return handler(*args, **kwargs)
+    wrapper._needs_seat = True
+    return wrapper
 
 
 def dm_only(handler):
@@ -408,7 +523,7 @@ def dm_only(handler):
 
     Gating /dm alone would have been theatre: the page is just buttons, and every
     button is a socket event any connected client can emit. This is where the
-    DM's authority actually lives.
+    DM's authority actually lives — the DM password, not merely the join code.
     """
     @functools.wraps(handler)
     def wrapper(*args, **kwargs):
@@ -416,6 +531,7 @@ def dm_only(handler):
             emit("dm_denied", {"event": handler.__name__})
             return None
         return handler(*args, **kwargs)
+    wrapper._needs_dm = True
     return wrapper
 
 
@@ -468,10 +584,17 @@ def _recent_feed(limit: int = 30) -> list:
 
 
 @socketio.on("roll_request")
+@at_table_only
 def on_roll_request(data):
+    data = data or {}
     character_id = data.get("character_id")
     ability = data.get("ability", "str")
     proficient = bool(data.get("proficient", False))
+    # The HTTP play page already refuses someone else's sheet. The socket
+    # used to roll for any id a seated player could guess.
+    if not _player_owns(character_id):
+        emit("roll_result", {"error": "unknown character"})
+        return
     char = character.get_character(character_id)
     if not char:
         emit("roll_result", {"error": "unknown character"})
@@ -494,6 +617,7 @@ def on_disconnect():
 
 
 @socketio.on("watching")
+@at_table_only
 def on_watching(data):
     """A device says which character's sheet it has open, so the table view can
     show people rather than just a count."""
@@ -502,17 +626,26 @@ def on_watching(data):
 
 
 @socketio.on("player_roll")
+@at_table_only
 def on_player_roll(data):
     """A player picked up the die the DM asked for.
 
     The token is all the client sends. It cannot send a number -- a client that
     could would send a twenty every time -- so the engine still rolls; this only
-    says when.
+    says when. The token is broadcast with the prompt so every phone can show
+    it, which means any seated player can see it: only the character's own
+    player, or the DM, is allowed to answer it.
     """
-    handoff.answer(data.get("token"))
+    data = data or {}
+    token = data.get("token")
+    character_id = handoff.character_for(token)
+    if character_id is not None and not _player_owns(character_id) and not _is_dm():
+        return
+    handoff.answer(token)
 
 
 @socketio.on("companion_turn")
+@at_table_only
 def on_companion_turn(data):
     """Let an unclaimed entity take its turn.
 
@@ -550,10 +683,12 @@ def on_companion_turn(data):
 
 
 @socketio.on("submit_action")
+@at_table_only
 def on_submit_action(data):
+    data = data or {}
     character_id = data.get("character_id")
     action_text = (data.get("action_text") or "").strip()
-    if not action_text:
+    if not action_text or not _player_owns(character_id):
         return
     dm.handle_player_action(character_id, action_text, socketio)
 
@@ -566,7 +701,9 @@ def _broadcast_encounter():
 
 
 @socketio.on("monster_search")
+@dm_only
 def on_monster_search(data):
+    data = data or {}
     monsters = encounter.list_srd_monsters(
         query=(data.get("query") or "").strip() or None,
         max_cr=data.get("max_cr"),
@@ -671,6 +808,7 @@ def on_dm_award_xp(data):
 
 
 @socketio.on("set_voice")
+@at_table_only
 def on_set_voice(data):
     # Room-wide: this silences the DM for everyone, which is a table decision.
     # Muting only your own device is separate and lives in the browser, so one
@@ -727,51 +865,108 @@ def _ollama_rivals():
     ]
 
 
-def _tailscale_address():
-    """This machine's address on the tailnet, if it is on one.
-
-    How a remote player actually reaches the game: the LAN address above is
-    meaningless to someone in another house, and the tailnet address works from
-    anywhere without forwarding a port or putting the game on the public
-    internet. Returns the MagicDNS name when there is one -- it is far easier to
-    read out than 100.x.y.z -- and falls back to the raw address.
-    """
+def _tailscale_self() -> dict:
     if not shutil.which("tailscale"):
-        return None
+        return {}
     try:
-        status = subprocess.run(["tailscale", "status", "--json"],
-                                capture_output=True, timeout=5, text=True)
-        if status.returncode == 0:
-            self_node = json.loads(status.stdout).get("Self") or {}
-            name = (self_node.get("DNSName") or "").rstrip(".")
-            if name:
-                return name
-            ips = self_node.get("TailscaleIPs") or []
-            if ips:
-                return ips[0]
+        status = subprocess.run(
+            ["tailscale", "status", "--json"],
+            capture_output=True, timeout=5, text=True,
+        )
+        if status.returncode != 0:
+            return {}
+        return json.loads(status.stdout).get("Self") or {}
     except (OSError, subprocess.SubprocessError, ValueError):
-        pass
+        return {}
+
+
+def _tailscale_ips() -> list:
+    return list(_tailscale_self().get("TailscaleIPs") or [])
+
+
+def _tailscale_bind_ip() -> str | None:
+    """The 100.x address, if Tailscale has one. Not a LAN address."""
+    for ip in _tailscale_ips():
+        if isinstance(ip, str) and ip.startswith("100."):
+            return ip
     return None
 
 
+def _tailscale_address():
+    """This machine's name on the tailnet, if it is on one.
+
+    MagicDNS when there is one — easier to read out than 100.x.y.z — and the
+    raw address otherwise. This is what a phone opens. It is not an address
+    this process binds unless NOVA_DM_BIND says so.
+    """
+    self_node = _tailscale_self()
+    if not self_node:
+        return None
+    name = (self_node.get("DNSName") or "").rstrip(".")
+    if name:
+        return name
+    ips = self_node.get("TailscaleIPs") or []
+    return ips[0] if ips else None
+
+
+def listen_host(raw: str | None = None) -> str:
+    """Where the process listens.
+
+    Loopback unless the operator opts in. The game is not on the LAN and not
+    on the public internet unless someone sets NOVA_DM_BIND to an address that
+    is. `tailscale` means this machine's 100.x address, which other tailnet
+    devices can open and the wifi cannot. It does not fall back to 0.0.0.0:
+    a missing tailnet must not become "listen everywhere".
+
+    On a rootless Tailscale (userspace networking) the 100.x address is not
+    in the kernel, so binding it accepts nothing. `tailscale serve` is the
+    path that works there: HTTPS on the tailnet, proxied to 127.0.0.1.
+    """
+    if raw is None:
+        raw = os.environ.get("NOVA_DM_BIND", "127.0.0.1")
+    choice = (raw or "").strip()
+    if choice.lower() in ("", "loopback", "localhost", "127.0.0.1"):
+        return "127.0.0.1"
+    if choice.lower() == "tailscale":
+        ip = _tailscale_bind_ip()
+        if not ip:
+            raise SystemExit(
+                "NOVA_DM_BIND=tailscale but this machine has no Tailscale "
+                "100.x address. Leave NOVA_DM_BIND unset and run "
+                "`tailscale serve --bg 5050` so the tailnet proxies to "
+                "127.0.0.1."
+            )
+        return ip
+    return choice
+
+
 if __name__ == "__main__":
-    # 0.0.0.0 keeps same-room play working over wifi. Set NOVA_DM_BIND to the
-    # tailnet address to serve *only* the tailnet -- worth doing if this laptop
-    # is ever on a network whose other occupants aren't invited.
-    host = os.environ.get("NOVA_DM_BIND", "0.0.0.0")
+    host = listen_host()
     port = int(os.environ.get("NOVA_DM_PORT", "5050"))
 
     lan = _lan_ip()
     tailnet = _tailscale_address()
 
-    print(f"nova-dm running on {host}:{port}")
-    print(f"  here:    http://localhost:{port}")
-    if lan:
-        print(f"  wifi:    http://{lan}:{port}          (same house)")
-    if tailnet:
-        print(f"  tailnet: http://{tailnet}:{port}   <- send this to remote players")
+    print(f"nova-dm listening on {host}:{port}")
+    if host in ("127.0.0.1", "::1", "localhost"):
+        print(f"  this machine: http://127.0.0.1:{port}")
+        print(f"  phone:        tailscale serve --bg {port}")
+        if tailnet:
+            print(f"                then https://{tailnet}/")
+        else:
+            print("                (tailscale is not connected)")
+        print("  LAN and the public internet cannot open this.")
+    elif host.startswith("100."):
+        print(f"  tailnet only: http://{host}:{port}")
+        if tailnet:
+            print(f"                https://{tailnet}/  if `tailscale serve` is also on")
     else:
-        print("  tailnet: not connected -- run 'tailscale up' for remote players")
+        print(f"  bound to {host}, which is not loopback.")
+        if host in ("0.0.0.0", "::", "[::]"):
+            print("  ! every interface is open. The wifi can reach this game.")
+            print("    Unset NOVA_DM_BIND to listen on 127.0.0.1 only.")
+            if lan:
+                print(f"    wifi would be http://{lan}:{port}")
 
     # The codes are printed every start, not just the first: they live in a file
     # nobody is going to go looking for, and the DM needs to read the join code

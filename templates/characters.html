@@ -5,11 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>nova-dm — Characters</title>
 <style>
-  body { font-family: system-ui, sans-serif; background:#12141a; color:#e8e8ec; margin:0; padding:20px; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; background:#12141a; color:#e8e8ec; margin:0;
+         padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom)); }
   h1 { font-size:18px; margin:0 0 4px; }
   .sub { color:#9098ac; font-size:13px; margin-bottom:20px; }
   .char-card { background:#1b1e27; border:1px solid #2a2e3a; border-radius:10px; padding:14px 16px;
-               margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; }
+               margin-bottom:10px; display:flex; justify-content:space-between; align-items:center;
+               gap:10px; flex-wrap:wrap; }
   .char-card a { color:#e8e8ec; text-decoration:none; flex:1; }
   .char-name { font-weight:600; }
   .char-meta { color:#9098ac; font-size:12px; margin-top:2px; }
@@ -44,6 +47,12 @@
               border-radius:6px; padding:6px 10px; }
   .mini-btn:active { background:#232733; }
   .asi { color:#6a5cff; }
+  @media (max-width: 520px) {
+    .char-card { flex-direction:column; align-items:stretch; }
+    .char-actions { flex-wrap:wrap; }
+    .char-meta { overflow-wrap:anywhere; }
+    input, select, button { font-size:16px; }
+  }
 </style>
 </head>
 <body>

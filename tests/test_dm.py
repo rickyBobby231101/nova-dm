@@ -558,8 +558,12 @@ def test_a_client_cannot_send_its_own_number(monkeypatch):
     rolled = []  # (an unknown token is refused -- see test_handoff.py)
     monkeypatch.setattr(handoff, "answer", lambda token: rolled.append(token) or True)
 
-    # everything a client is allowed to say about a roll
-    app_module.on_player_roll({"token": "abc", "d20": 20, "total": 99})
+    # everything a client is allowed to say about a roll. The handler also
+    # requires a seat, which a direct call has to establish itself.
+    with app_module.app.test_request_context():
+        from flask import session
+        session["at_the_table"] = True
+        app_module.on_player_roll({"token": "abc", "d20": 20, "total": 99})
 
     assert rolled == ["abc"], "only the token is read; the numbers are ignored"
 

@@ -41,6 +41,19 @@ def pytest_configure(config):
 
 
 @pytest.fixture(autouse=True)
+def reset_login_throttles():
+    """A test that mistypes the join code must not lock the next test out.
+
+    The limiter is process-wide, and the test client is always 127.0.0.1.
+    """
+    from engine import auth
+    auth.join_attempts.reset()
+    auth.dm_attempts.reset()
+    yield
+    auth.join_attempts.reset()
+
+
+@pytest.fixture(autouse=True)
 def never_wait_for_a_player(monkeypatch):
     """No test may block on somebody tapping a button.
 

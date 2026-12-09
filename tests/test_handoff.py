@@ -51,6 +51,15 @@ def test_a_double_tap_only_counts_once():
     assert handoff.answer(pending.token) is False
 
 
+def test_character_for_names_a_live_prompt_and_nothing_else():
+    pending = handoff.open_prompt(character_id=7)
+    assert handoff.character_for(pending.token) == 7
+    assert handoff.character_for("not-a-token") is None
+    assert handoff.character_for("") is None
+    handoff.answer(pending.token)
+    assert handoff.character_for(pending.token) is None
+
+
 def test_an_unknown_token_is_refused():
     assert handoff.answer("not-a-real-token") is False
     assert handoff.answer(None) is False

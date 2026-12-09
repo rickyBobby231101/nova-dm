@@ -5,7 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>DM Screen — nova-dm</title>
 <style>
-  body { font-family: system-ui, sans-serif; background:#12141a; color:#e8e8ec; margin:0; padding:16px;
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; background:#12141a; color:#e8e8ec; margin:0;
+         padding: max(12px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
          max-width:1100px; margin-left:auto; margin-right:auto; }
   h1 { font-size:18px; margin:0 0 14px; }
   h1 .sub { color:#9098ac; font-size:12px; font-weight:400; margin-left:8px; }
@@ -15,7 +17,7 @@
   .card h2 { font-size:12px; letter-spacing:.05em; color:#9098ac; margin:0 0 10px; text-transform:uppercase;
              display:flex; justify-content:space-between; align-items:center; }
   input, select { padding:8px; border-radius:6px; border:1px solid #333848; background:#12141a;
-                  color:#e8e8ec; font-size:13px; }
+                  color:#e8e8ec; font-size:16px; max-width:100%; }
   input[type=number] { width:64px; }
   button { padding:8px 12px; border-radius:8px; border:none; background:#6a5cff; color:white;
            font-size:13px; font-weight:600; cursor:pointer; }
@@ -24,7 +26,9 @@
   button:disabled { background:#333848; color:#666; cursor:not-allowed; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   .combatant { display:flex; align-items:center; gap:8px; padding:7px 8px; border-radius:8px;
-               border:1px solid transparent; }
+               border:1px solid transparent; flex-wrap:wrap; }
+  .combatant .row { flex:1 1 100%; }
+  .error { color:#ff8080; font-size:13px; margin:0 0 10px; }
   .combatant.turn { border-color:#6a5cff; background:#1e2130; }
   .combatant.down { opacity:.45; }
   .combatant .init { font-size:11px; color:#9098ac; width:26px; text-align:right; }
@@ -78,7 +82,7 @@
           </span>
           {% endif %}
         </h2>
-        <div id="order"><div class="empty">No encounter running. Build one from the SRD →</div></div>
+        <div id="order"><div class="empty">No encounter running.</div></div>
       </div>
 
       <div class="card">
@@ -149,12 +153,14 @@
            something badly wrong, which is not the happy path but is a real one. -->
       <div class="card">
         <h2>Watching</h2>
-        <div class="empty">Nova is running this table. If it stalls,
-          <a href="#" onclick="document.getElementById('override').style.display='block';return false"
-             style="color:#6a5cff">take manual control</a>.</div>
-        <form method="post" action="/dm" id="override" style="display:none; margin-top:10px">
-          <input type="password" name="dm_password" placeholder="DM password" style="width:100%">
-          <button type="submit" style="margin-top:8px">TAKE CONTROL</button>
+        {% if error %}<p class="error">{{ error }}</p>{% endif %}
+        <div class="empty">Nova is running this table. The manual controls need
+          the DM password — the join code does not open them.</div>
+        <form method="post" action="/dm" id="override" style="margin-top:10px">
+          <input type="password" name="dm_password" placeholder="DM password" style="width:100%"
+                 maxlength="64" autocapitalize="characters" autocorrect="off" spellcheck="false"
+                 autocomplete="current-password">
+          <button type="submit" style="margin-top:8px; min-height:44px">TAKE CONTROL</button>
         </form>
       </div>
       {% endif %}
@@ -168,6 +174,7 @@
 <script src="/static/vendor/socket.io.min.js"></script>
 <script src="/static/narration.js"></script>
 <script>
+  const CAN_CONTROL = {{ can_control | tojson }};
   const socket = io();
   socket.on('narration', (clip) => NovaNarration.enqueue(clip));
   NovaNarration.onState((s) => {
@@ -235,12 +242,16 @@
     const box = document.getElementById('order');
     const title = document.getElementById('enc-name');
     const running = !!state;
-    document.getElementById('next-turn').disabled = !running;
-    document.getElementById('end-enc').disabled = !running;
+    const next = document.getElementById('next-turn');
+    const end = document.getElementById('end-enc');
+    if (next) next.disabled = !running;
+    if (end) end.disabled = !running;
 
     if (!running) {
       title.textContent = 'no encounter';
-      box.innerHTML = '<div class="empty">No encounter running. Build one from the SRD →</div>';
+      box.innerHTML = CAN_CONTROL
+        ? '<div class="empty">No encounter running. Build one from the SRD →</div>'
+        : '<div class="empty">No encounter running.</div>';
       return;
     }
     title.textContent = `${state.name} · round ${state.round}`;
@@ -255,6 +266,7 @@
         <div class="nm">${c.name}<span class="tag">${c.kind === 'monster' ? 'monster' : 'PC'}</span></div>
         <div class="hp-bar-bg"><div class="hp-bar-fg ${tone}" style="width:${pct}%"></div></div>
         <div class="hp">${c.current_hp}/${c.max_hp}</div>`;
+      if (CAN_CONTROL) {
       const controls = document.createElement('div');
       controls.className = 'row';
       controls.innerHTML = `
@@ -272,6 +284,7 @@
         <input type="number" min="1" value="1" id="dur-${c.id}" class="dur" style="display:none" title="Rounds it lasts">
         <button class="mini" onclick="addCondition(${c.id})">+COND</button>`;
       el.appendChild(controls);
+      }
 
       // Chips: click one to clear it. Also where "cannot act" shows up.
       if (c.conditions && c.conditions.length) {
@@ -283,9 +296,12 @@
           const base = cd.name === 'exhaustion' ? `${cd.name} ${cd.level}` : cd.name;
           chip.textContent = cd.until_label ? `${base} · ${cd.until_label.replace('until ', '')}`
                            : cd.remaining !== undefined ? `${base} · ${cd.remaining}` : base;
-          chip.title = (CONDITION_TEXT[cd.name] || '') + '\n\n(click to clear)';
-          chip.onclick = () => socket.emit('dm_condition',
-            {apply: false, combatant_id: c.id, condition: cd.name});
+          chip.title = CONDITION_TEXT[cd.name] || '';
+          if (CAN_CONTROL) {
+            chip.title = (chip.title ? chip.title + '\n\n' : '') + '(click to clear)';
+            chip.onclick = () => socket.emit('dm_condition',
+              {apply: false, combatant_id: c.id, condition: cd.name});
+          }
           chips.appendChild(chip);
         });
         if (!c.can_act) {
@@ -412,7 +428,7 @@
     reasonEl.value = '';
   }
 
-  searchMonsters();
+  if (CAN_CONTROL) searchMonsters();
 </script>
 </body>
 </html>

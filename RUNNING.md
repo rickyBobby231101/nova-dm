@@ -5,17 +5,57 @@ game is already up and already on the tailnet**. There is no startup ritual.
 
 ## Where it lives
 
+The process listens on **127.0.0.1:5050** unless `NOVA_DM_BIND` is set. The
+wifi cannot open it, and neither can the public internet.
+
 | | |
 |---|---|
-| Game | `http://localhost:5050` |
-| Same house, over wifi | `http://192.168.1.241:5050` |
-| Anywhere, over the tailnet | `http://<this-machine>.<your-tailnet>.ts.net:5050` |
-| ...or by address | `http://<tailnet-ip>:5050` |
-| DM screen | add `/dm` to any of the above |
+| This laptop | `http://127.0.0.1:5050` |
+| Your phone, over the tailnet | `https://<this-machine>.<your-tailnet>.ts.net/` |
+| DM screen | add `/dm` |
 
-The wifi address can change if the router hands out a new lease. The tailnet
-name never does. `tailscale status` prints both of yours; they are deliberately
-not written down here, because this repo is public.
+`NOVA_DM_BIND=0.0.0.0` listens on every interface, including the LAN. Don't set
+it. `NOVA_DM_BIND=tailscale` binds this machine's 100.x address and nothing
+else, which works when Tailscale is in kernel mode. This laptop's Tailscale is
+rootless, so use `tailscale serve` (below) instead of binding 100.x — the
+address is not in the kernel, and a bind to it accepts nothing.
+
+The tailnet name never changes. `tailscale status` prints yours; it is
+deliberately not written down here, because this repo is public.
+
+## Play from your phone
+
+After pulling, on the laptop:
+
+```bash
+systemctl --user restart nova-dm
+```
+
+Nothing else, if `tailscale serve` is already forwarding 5050 to
+`127.0.0.1:5050`. If the unit sets `NOVA_DM_BIND=0.0.0.0`, remove that line,
+`systemctl --user daemon-reload`, and restart. Do not set a bind address to
+"make the phone work" — serve does that without opening the LAN.
+
+If serve is not up yet (once; it survives restarts of the game):
+
+```bash
+tailscale serve --bg 5050
+tailscale serve status
+```
+
+The phone, with Tailscale connected, opens `https://<name>.<tailnet>.ts.net/`.
+No `:5050`. The proxy is HTTPS, so the session cookie is Secure. `tailscale
+serve reset` turns the proxy off.
+
+The join code is printed in the service log, and stored next to the DM
+password:
+
+```bash
+journalctl --user -u nova-dm -n 40
+```
+
+`~/.config/nova-dm/secrets.json` (mode 0600) has both. Give players the join
+code only. `/dm` asks for the other one.
 
 ## Codes
 
@@ -51,12 +91,15 @@ journalctl --user -u nova-dm -f      # watch a turn happen live
 1. `tailscale invite` — or the admin console at
    <https://login.tailscale.com/admin/users>
 2. They install Tailscale (phone or desktop) and accept.
-3. Send them the tailnet URL and the join code.
+3. Send them the tailnet URL (`https://…ts.net/`, from `tailscale serve`) and
+   the join code. Not the DM password.
 
 The player-facing walkthrough lives in `Join-The-Table.md`.
 
-Nothing is ever exposed to the public internet. Only devices on your tailnet can
-reach the game, and they still need the join code.
+Nothing is on the public internet, and nothing is on the LAN, as long as the
+process is on 127.0.0.1 and `tailscale serve` is what publishes it. A device
+on the tailnet still needs the join code. The DM password is a second door
+for the controls on `/dm`.
 
 ## Backups
 
