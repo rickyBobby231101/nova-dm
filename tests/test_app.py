@@ -36,12 +36,8 @@ def _join(client, name="Chazel"):
 
 
 def _become_dm(client):
-    """Kept as a no-op so older tests still read.
-
-    There is no second door as of 2026-09-05: being at the table is being the
-    DM. The helper stays rather than being deleted from a dozen call sites, and
-    says so here so nobody concludes a password still exists."""
-    return None
+    """The second door. The join code seats a player; this is the DM password."""
+    return client.post("/dm", data={"dm_password": auth.dm_password()})
 
 
 def _socket_client():
@@ -93,6 +89,24 @@ def test_character_creation_end_to_end(client):
     assert data["race"] == "dwarf"
     assert data["con"] == 16  # dwarf +2 CON applied
     assert data["max_hp"] > 0
+
+
+def test_a_player_cannot_roll_or_read_someone_elses_sheet():
+    """The play page already refused this. The socket and the sheet API did not."""
+    _owner, char_id = _join_and_create(name="Chazel", char_name="Mira")
+    other = app_module.app.test_client()
+    other.post("/join", data={"name": "Someone Else", "join_code": auth.join_code()})
+
+    assert other.get(f"/api/character/{char_id}").status_code == 404
+
+    sock = SocketIOTestClient(app_module.app, app_module.socketio, flask_test_client=other)
+    sock.get_received()
+    sock.emit("roll_request", {"character_id": char_id, "ability": "wis", "proficient": True})
+    result = [r for r in sock.get_received() if r["name"] == "roll_result"][-1]["args"][0]
+    assert "error" in result
+
+    _become_dm(other)
+    assert other.get(f"/api/character/{char_id}").status_code == 200
 
 
 def test_play_page_rejects_other_players_character(client):
@@ -258,31 +272,48 @@ def test_socket_refuses_a_browser_that_never_joined():
     assert not stranger.is_connected()
 
 
-def test_the_table_can_drive_the_dm_events():
-    """As of 2026-09-05 the join code is the only door.
+def test_the_join_code_does_not_drive_the_dm_events():
+    """The join code seats a player. It does not deal damage or award XP.
 
-    There used to be a second password on the manual controls. Daniel: "we
-    don't need a password." The threat model is a private tailnet among
-    invited friends, and a second credential only meant the one person who
-    could unstick a stalled turn had to be at the laptop that knew it.
-
-    So anyone at the table can now drive them — which is the point: someone
-    else keeps the game moving while Daniel plays rather than runs it."""
+    The password is the other secret, on purpose: a code read aloud over a
+    call is sitting in someone else's notes, and that must not be the board.
+    """
     player = _socket_client()  # join code only
     player.get_received()
 
     player.emit("dm_award_xp", {"amount": 10})
 
-    assert "dm_denied" not in [r["name"] for r in player.get_received()]
+    denied = [r for r in player.get_received() if r["name"] == "dm_denied"]
+    assert denied, "a seated player awarded XP without the DM password"
 
 
-def test_the_dm_screen_no_longer_challenges(client):
-    """The second password is gone; the screen opens for anyone at the table."""
+def test_the_dm_password_drives_the_dm_events():
+    dm_client = _dm_socket_client()
+    dm_client.get_received()
+
+    dm_client.emit("dm_award_xp", {"amount": 0})
+
+    assert "dm_denied" not in [r["name"] for r in dm_client.get_received()]
+
+
+def test_the_dm_screen_asks_before_it_offers_the_controls(client):
+    """Watching is the join code. The builder is the DM password."""
     _join(client)
-    resp = client.get("/dm")
+    watching = client.get("/dm")
 
-    assert resp.status_code == 200
-    assert b"Encounter Builder" in resp.data
+    assert watching.status_code == 200
+    assert b"The Table" in watching.data
+    assert b"Encounter Builder" not in watching.data
+    assert b"DM password" in watching.data
+
+    wrong = client.post("/dm", data={"dm_password": "NOPE"})
+    assert wrong.status_code == 403
+    assert b"password isn" in wrong.data
+    assert b"Encounter Builder" not in wrong.data
+
+    right = client.post("/dm", data={"dm_password": auth.dm_password()},
+                        follow_redirects=True)
+    assert b"Encounter Builder" in right.data
 
 
 def test_a_stranger_still_cannot_drive_the_dm_events():
@@ -476,7 +507,7 @@ def test_a_poisoned_character_rolls_checks_at_disadvantage():
 
 
 def test_monster_search_returns_srd_matches():
-    client = _socket_client()
+    client = _dm_socket_client()
     client.get_received()
     client.emit("monster_search", {"query": "goblin"})
     results = [r for r in client.get_received() if r["name"] == "monster_results"][-1]
@@ -648,23 +679,23 @@ def test_anyone_with_the_join_code_can_watch_the_table():
     assert b"The Table" in resp.data
 
 
-def test_everyone_at_the_table_is_offered_the_controls():
-    """The escape hatch is now open to whoever is present, not to whoever knows
-    a second secret. The hatch itself stays: it is the only way to move the
-    game when the model stalls, and deleting a working escape hatch because it
-    is not the happy path is how an evening ends early."""
+def test_the_controls_stay_behind_the_dm_password():
+    """The hatch stays. It is the only way to move the game when the model
+    stalls. What changed is who can pull it: the DM password, not every phone
+    that was read the join code."""
     client = app_module.app.test_client()
     _join(client)
+    assert b"Encounter Builder" not in client.get("/dm").data
 
+    _become_dm(client)
     resp = client.get("/dm")
 
     assert b"Encounter Builder" in resp.data
 
 
 def test_the_manual_override_is_still_there():
-    """The password went; the escape hatch did not. It is the only way to move
-    the game when the model stalls, and deleting a working escape hatch because
-    it is not the happy path is how an evening ends early."""
+    """The password is back on the hatch; the hatch itself is still there. It
+    is the only way to move the game when the model stalls."""
     client = app_module.app.test_client()
     _join(client)
     _become_dm(client)

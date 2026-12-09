@@ -27,9 +27,10 @@ You'll know it worked when the Tailscale app says **Connected**.
 
 > ### The link I sent you
 
-Any browser. Works fine on a phone. It ends in `.ts.net:5050` — that is the
-tailnet address of the laptop the game runs on, and it only works once
-Tailscale says **Connected**.
+Any browser. It works on a phone. It looks like `https://something.ts.net`
+— no port on the end. That address only exists on the private network, and
+it only loads once Tailscale says **Connected**. Cafe wifi with Tailscale
+switched off will not open it.
 
 ## 4. Join
 

@@ -48,6 +48,22 @@ def open_prompt(character_id: int) -> Pending:
     return pending
 
 
+def character_for(token: str):
+    """Whose check this token answers, or None if it isn't a live prompt.
+
+    The token is what the server sent, not a number, so knowing it is not the
+    same as being the player the DM asked. Callers that need to refuse someone
+    else's die read this before `answer`.
+    """
+    if not token:
+        return None
+    with _lock:
+        pending = _pending.get(token)
+        if pending is None or pending.answered:
+            return None
+        return pending.character_id
+
+
 def answer(token: str) -> bool:
     """A player tapped. Returns False for a token that is unknown or already
     used -- a double tap must not roll twice."""

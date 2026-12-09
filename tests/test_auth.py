@@ -113,6 +113,48 @@ def test_rotate_refuses_anything_it_does_not_own():
         auth.rotate("nonsense")
 
 
+def test_secrets_stay_private_under_a_permissive_umask():
+    """write_text then chmod leaves a window at 0666 when umask is 0."""
+    old = os.umask(0)
+    try:
+        auth.reset_cache()
+        auth.SECRETS_PATH.unlink(missing_ok=True)
+        auth.join_code()
+    finally:
+        os.umask(old)
+
+    assert stat.S_IMODE(auth.SECRETS_PATH.stat().st_mode) == 0o600
+    assert stat.S_IMODE(auth.SECRETS_PATH.parent.stat().st_mode) == 0o700
+
+
+def test_an_existing_loose_file_is_tightened_on_load():
+    auth.join_code()
+    auth.SECRETS_PATH.chmod(0o644)
+    auth.reset_cache()
+
+    auth.join_code()
+
+    assert stat.S_IMODE(auth.SECRETS_PATH.stat().st_mode) == 0o600
+
+
+def test_a_wrong_length_guess_is_simply_wrong():
+    """Different lengths used to return early inside compare_digest."""
+    assert not auth.check_join_code("A")
+    assert not auth.check_join_code("A" * 80)
+    assert auth.check_join_code(auth.join_code())
+
+
+def test_repeated_misses_pause_that_address():
+    limiter = auth.AttemptLimiter(max_failures=3, window_seconds=60, lock_seconds=60)
+    assert not limiter.blocked("phone")
+    for _ in range(3):
+        limiter.record_failure("phone")
+    assert limiter.blocked("phone")
+    assert not limiter.blocked("someone-else")
+    limiter.record_success("phone")
+    assert not limiter.blocked("phone")
+
+
 def test_a_corrupt_file_is_replaced_rather_than_crashing_the_app():
     """The alternative is a game that won't boot because a file got truncated."""
     auth.SECRETS_PATH.parent.mkdir(parents=True, exist_ok=True)

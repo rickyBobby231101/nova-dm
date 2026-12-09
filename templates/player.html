@@ -5,8 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{{ character.name }} — nova-dm</title>
 <style>
-  body { font-family: system-ui, sans-serif; background:#12141a; color:#e8e8ec; margin:0; padding:16px;
-         max-width:520px; margin-left:auto; margin-right:auto; }
+  body { font-family: system-ui, sans-serif; background:#12141a; color:#e8e8ec; margin:0;
+         padding: max(12px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+         max-width:520px; margin-left:auto; margin-right:auto; box-sizing:border-box; }
+  * { box-sizing: border-box; }
   .sheet { background:#1b1e27; border:1px solid #2a2e3a; border-radius:12px; padding:16px; margin-bottom:14px; }
   .name-row { display:flex; align-items:center; gap:10px; margin-bottom:6px; }
   .name-row h1 { flex:1; min-width:0; }
@@ -16,7 +18,7 @@
   .hp-bar-fg { background:#4caf7d; height:100%; transition:width .3s; }
   .hp-text { font-size:12px; color:#c8ccdc; text-align:right; }
   .stat-row { display:flex; gap:16px; font-size:12px; color:#9098ac; margin-top:6px; }
-  .abilities { display:grid; grid-template-columns:repeat(6, 1fr); gap:6px; margin-top:12px; }
+  .abilities { display:grid; grid-template-columns:repeat(6, minmax(0, 1fr)); gap:4px; margin-top:12px; }
   .ability { background:#12141a; border-radius:6px; padding:6px 2px; text-align:center; }
   .ability .label { font-size:10px; color:#9098ac; }
   .ability .score { font-size:14px; font-weight:600; }
@@ -29,7 +31,14 @@
   select, textarea { width:100%; box-sizing:border-box; padding:9px; border-radius:6px; border:1px solid #333848;
                      background:#12141a; color:#e8e8ec; font-size:14px; margin-bottom:8px; }
   textarea { resize:vertical; min-height:60px; }
-  .row { display:flex; gap:8px; align-items:center; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .roll-row select { width:auto; flex:1 1 8rem; min-width:0; margin-bottom:0; }
+  .roll-row button { min-height:44px; }
+  .card-head { flex-wrap:wrap; gap:8px; }
+  .head-actions { display:flex; flex-wrap:wrap; gap:6px; }
+  #action-submit { width:100%; min-height:48px; }
+  .name-row .meta { overflow-wrap:anywhere; }
+  .combatant .nm { min-width:0; }
   label.chk { font-size:12px; color:#9098ac; display:flex; align-items:center; gap:4px; white-space:nowrap; }
   button { padding:10px 16px; border-radius:8px; border:none; background:#6a5cff;
            color:white; font-size:14px; font-weight:600; cursor:pointer; }
@@ -70,6 +79,11 @@
   .switch { font-size:10px; letter-spacing:1px; color:#9098ac; text-decoration:none;
              border:1px solid #333848; border-radius:6px; padding:5px 8px; white-space:nowrap; }
   .switch:active { background:#232733; }
+  @media (max-width: 420px) {
+    .name-row { flex-wrap:wrap; }
+    .name-row h1 { font-size:17px; }
+    select, textarea, button { font-size:16px; }
+  }
 </style>
 </head>
 <body>
@@ -108,7 +122,7 @@
 
   <div class="card">
     <h2>Roll a Check</h2>
-    <div class="row">
+    <div class="row roll-row">
       <select id="roll-ability">
         <option value="str">STR</option><option value="dex">DEX</option><option value="con">CON</option>
         <option value="int_">INT</option><option value="wis">WIS</option><option value="cha">CHA</option>
@@ -156,9 +170,11 @@
 
   <div class="card">
     <h2 class="card-head">
-      Campaign Feed
-      <button id="device-mute" class="mini" onclick="toggleDeviceMute()">THIS DEVICE: ON</button>
-      <button id="voice-toggle" class="mini" onclick="toggleVoice()">DM VOICE: ON</button>
+      <span>Campaign Feed</span>
+      <span class="head-actions">
+        <button id="device-mute" class="mini" onclick="toggleDeviceMute()">THIS DEVICE: ON</button>
+        <button id="voice-toggle" class="mini" onclick="toggleVoice()">DM VOICE: ON</button>
+      </span>
     </h2>
     <!-- Phones refuse audio nobody asked for, and refuse it silently. This is
          the gesture that unlocks it; it hides itself once audio works. -->
